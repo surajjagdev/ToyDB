@@ -179,6 +179,40 @@ func (m *TransactionManager) Commit(tx *Transaction) error {
 // failed pre-checks, or tests with a no-op WAL). The Abort record is still
 // written so recovery classifies the transaction as a loser.
 func (m *TransactionManager) Abort(tx *Transaction, applier UndoApplier) error {
+	// Phase 1: preconditions, no state change.
+	//
+	// The WAL batches writes: Append returns as soon as the record is in
+	// the writer's buffer. ReadAt reads from disk only. Before walking the
+	// undo chain, flush everything this tx wrote so ReadAt can find it.
+	if tx.LastLSN != 0 {
+		if err := m.wal.FlushUpTo(tx.LastLSN); err != nil {
+			return fmt.Errorf("abort: flush WAL up to %v: %w", tx.LastLSN, err)
+		}
+	}
+
+	// If no applier was provided, verify the undo chain has no
+	// before-image. Aborting without an applier while before-images exist
+	// leaves stale state on disk (e.g. an xmax from a delete that never
+	// gets reversed), and that state survives restarts because recovery
+	// trusts RecAbort and does not undo aborted transactions.
+	if applier == nil {
+		lsn := tx.LastLSN
+		for lsn != 0 {
+			rec, err := m.wal.ReadAt(lsn)
+			if err != nil {
+				return fmt.Errorf("abort: read record at %v: %w", lsn, err)
+			}
+			if rec.Flags&wal.FlagHasBefore != 0 {
+				return fmt.Errorf(
+					"abort: tx %d has a before-image record at %v; "+
+						"an UndoApplier is required to undo it",
+					tx.Id, rec.LSN)
+			}
+			lsn = rec.PrevLSN
+		}
+	}
+
+	// Phase 2: transition state. Only one goroutine can win this.
 	m.mu.Lock()
 	if tx.State != Active && tx.State != Committing {
 		m.mu.Unlock()
@@ -187,6 +221,7 @@ func (m *TransactionManager) Abort(tx *Transaction, applier UndoApplier) error {
 	tx.State = Aborting
 	m.mu.Unlock()
 
+	// Phase 3: undo walk, if we have an applier.
 	if applier != nil {
 		lsn := tx.LastLSN
 		for lsn != 0 {
@@ -213,6 +248,7 @@ func (m *TransactionManager) Abort(tx *Transaction, applier UndoApplier) error {
 		}
 	}
 
+	// Phase 4: write RecAbort, flush, cleanup.
 	abortLSN, err := m.wal.Append(&wal.Record{
 		TxID:    tx.Id,
 		PrevLSN: tx.LastLSN,

@@ -3,9 +3,11 @@ package access
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -161,7 +163,6 @@ func readInt(
 // -----------------------------------------------------------------------------
 // Basic insert + read
 // -----------------------------------------------------------------------------
-
 func TestTableHeap_InsertAndGet(t *testing.T) {
 	env := setupEnv(t, 2, 8)
 	defer env.Shutdown(t)
@@ -170,6 +171,8 @@ func TestTableHeap_InsertAndGet(t *testing.T) {
 	tx := beginTx(t, env)
 
 	rid := insertInt(t, env, tx, schema, 42)
+
+	tx.NextCommandID()
 	if got := readInt(t, env, tx, schema, rid); got != 42 {
 		t.Fatalf("GetTuple = %d, want 42", got)
 	}
@@ -270,7 +273,14 @@ func TestAbortedDeleteIsVisible(t *testing.T) {
 	if err := env.heap.MarkTupleAsDeleted(tx1, rid); err != nil {
 		t.Fatal(err)
 	}
-	if err := env.tm.Abort(tx1, nil); err != nil {
+
+	// Abort with a real applier so the delete's before-image is undone
+	// and xmax is restored to 0. A nil applier would (correctly) be
+	// rejected because this transaction has a before-image record.
+	applier := NewHeapApplier(map[common.RelationID]*TableHeap{
+		env.heap.rel: env.heap,
+	})
+	if err := env.tm.Abort(tx1, applier); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1362,5 +1372,284 @@ func TestAllocatePageFPWSetsRecLSN(t *testing.T) {
 	frame.RUnlatch()
 	if pageLSN < frame.RecLSN() {
 		t.Errorf("pageLSN (%v) < recLSN (%v)", pageLSN, frame.RecLSN())
+	}
+}
+
+// TestAbortWithNilApplierFailsIfUndoNeeded verifies that Abort refuses to
+// proceed when the transaction has a before-image record but no applier was
+// provided. Without this guard, the delete's xmax would stay on the tuple
+// forever, making the row permanently un-updatable.
+func TestAbortWithNilApplierFailsIfUndoNeeded(t *testing.T) {
+	env := setupEnv(t, 2, 8)
+	defer env.Shutdown(t)
+
+	schema := intSchema(t)
+	ctx := context.Background()
+
+	tx0, _ := env.tm.Begin(ctx, transaction.BeginOptions{})
+	tx0.NextCommandID()
+	rid, _ := env.heap.InsertTuple(tx0,
+		NewTuple([]types.Value{types.NewInteger(1)}), schema)
+	env.tm.Commit(tx0)
+
+	tx1, _ := env.tm.Begin(ctx, transaction.BeginOptions{})
+	tx1.NextCommandID()
+	if err := env.heap.MarkTupleAsDeleted(tx1, rid); err != nil {
+		t.Fatal(err)
+	}
+
+	// Aborting with a nil applier must fail loudly.
+	err := env.tm.Abort(tx1, nil)
+	if err == nil {
+		t.Fatal("expected error from Abort with nil applier, got nil")
+	}
+	if !strings.Contains(err.Error(), "UndoApplier is required") {
+		t.Errorf("got %v, want an error mentioning UndoApplier", err)
+	}
+}
+
+func TestAbortedDeleteIsVisible2(t *testing.T) {
+	env := setupEnv(t, 2, 8)
+	defer env.Shutdown(t)
+
+	schema := intSchema(t)
+	ctx := context.Background()
+
+	tx0, _ := env.tm.Begin(ctx, transaction.BeginOptions{})
+	tx0.NextCommandID()
+	rid, _ := env.heap.InsertTuple(tx0,
+		NewTuple([]types.Value{types.NewInteger(42)}), schema)
+	if err := env.tm.Commit(tx0); err != nil {
+		t.Fatal(err)
+	}
+
+	tx1, _ := env.tm.Begin(ctx, transaction.BeginOptions{})
+	tx1.NextCommandID()
+	if err := env.heap.MarkTupleAsDeleted(tx1, rid); err != nil {
+		t.Fatal(err)
+	}
+
+	// Abort with a real applier so the delete is undone (xmax restored to 0).
+	applier := NewHeapApplier(map[common.RelationID]*TableHeap{
+		env.heap.rel: env.heap,
+	})
+	if err := env.tm.Abort(tx1, applier); err != nil {
+		t.Fatal(err)
+	}
+
+	tx2, _ := env.tm.Begin(ctx, transaction.BeginOptions{})
+	defer env.tm.Commit(tx2)
+
+	got, err := env.heap.GetTuple(tx2, rid, schema)
+	if err != nil {
+		t.Fatalf("row deleted by aborted tx is invisible: %v", err)
+	}
+	if v, ok := got.Values[0].(types.Fixed4ByteValue); !ok || int32(v.Value) != 42 {
+		t.Errorf("value = %v, want 42", got.Values[0])
+	}
+
+	// Bonus: verify the row is now updatable (the stale xmax is gone).
+	tx3, _ := env.tm.Begin(ctx, transaction.BeginOptions{})
+	tx3.NextCommandID()
+	if _, err := env.heap.UpdateTuple(tx3, rid,
+		NewTuple([]types.Value{types.NewInteger(43)}), schema); err != nil {
+		t.Fatalf("update after aborted delete failed: %v", err)
+	}
+	env.tm.Commit(tx3)
+}
+
+// TestConcurrentUpdatesToSameRow runs N goroutines each doing M updates to
+// the same logical row, with an OCC retry loop that retries on
+// ErrSerializationFailure and ErrTupleNotFound. Without fix #2, some
+// conflicts produce a non-retryable error and the goroutine gives up,
+// losing the update. With fix #2, all retries succeed.
+func TestConcurrentUpdatesToSameRow(t *testing.T) {
+	env := setupEnv(t, 4, 16)
+	defer env.Shutdown(t)
+
+	schema := intSchema(t)
+	ctx := context.Background()
+
+	tx0, _ := env.tm.Begin(ctx, transaction.BeginOptions{})
+	tx0.NextCommandID()
+	rid, err := env.heap.InsertTuple(tx0,
+		NewTuple([]types.Value{types.NewInteger(0)}), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.tm.Commit(tx0); err != nil {
+		t.Fatal(err)
+	}
+
+	const goroutines = 4
+	const updatesEach = 10
+
+	var (
+		wg      sync.WaitGroup
+		ridMu   sync.Mutex
+		curRid  = rid
+		failCnt atomic.Int32
+		doneCnt atomic.Int32
+	)
+
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < updatesEach; i++ {
+				newValue := int32(g*1000 + i + 1)
+				var lastErr error
+				for attempt := 0; attempt < 200; attempt++ {
+					ridMu.Lock()
+					target := curRid
+					ridMu.Unlock()
+
+					tx, err := env.tm.Begin(ctx, transaction.BeginOptions{})
+					if err != nil {
+						lastErr = err
+						break
+					}
+					tx.NextCommandID()
+					newRid, err := env.heap.UpdateTuple(tx, target,
+						NewTuple([]types.Value{types.NewInteger(newValue)}), schema)
+
+					if errors.Is(err, transaction.ErrSerializationFailure) ||
+						errors.Is(err, ErrTupleNotFound) {
+						env.tm.Abort(tx, nil)
+						lastErr = err
+						continue
+					}
+					if err != nil {
+						env.tm.Abort(tx, nil)
+						lastErr = err
+						break
+					}
+					if err := env.tm.Commit(tx); err != nil {
+						lastErr = err
+						break
+					}
+					ridMu.Lock()
+					curRid = newRid
+					ridMu.Unlock()
+					doneCnt.Add(1)
+					lastErr = nil
+					break
+				}
+				if lastErr != nil {
+					t.Errorf("goroutine %d update %d failed after retries: %v",
+						g, i, lastErr)
+					failCnt.Add(1)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if failCnt.Load() > 0 {
+		t.Fatalf("%d goroutines failed; %d updates succeeded",
+			failCnt.Load(), doneCnt.Load())
+	}
+	if got := doneCnt.Load(); got != goroutines*updatesEach {
+		t.Fatalf("succeeded %d updates, want %d", got, goroutines*updatesEach)
+	}
+}
+
+// TestUpdateLosesRaceToCommittedCompetitor verifies that when transaction B
+// loses an update race to transaction A that has already committed, B gets a
+// retryable ErrSerializationFailure rather than a generic error. This allows
+// the caller's retry loop to retry with a fresh snapshot.
+func TestUpdateLosesRaceToCommittedCompetitor(t *testing.T) {
+	env := setupEnv(t, 2, 8)
+	defer env.Shutdown(t)
+
+	schema := intSchema(t)
+	ctx := context.Background()
+
+	tx0, _ := env.tm.Begin(ctx, transaction.BeginOptions{})
+	tx0.NextCommandID()
+	rid, err := env.heap.InsertTuple(tx0,
+		NewTuple([]types.Value{types.NewInteger(1)}), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.tm.Commit(tx0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both begin concurrently. Both snapshots see V1.
+	txA, _ := env.tm.Begin(ctx, transaction.BeginOptions{})
+	txB, _ := env.tm.Begin(ctx, transaction.BeginOptions{})
+
+	// TxA updates and commits.
+	txA.NextCommandID()
+	if _, err := env.heap.UpdateTuple(txA, rid,
+		NewTuple([]types.Value{types.NewInteger(2)}), schema); err != nil {
+		t.Fatalf("txA update: %v", err)
+	}
+	if err := env.tm.Commit(txA); err != nil {
+		t.Fatalf("txA commit: %v", err)
+	}
+
+	// TxB tries to update the same rid. TxA has committed; TxB must get
+	// ErrSerializationFailure so it can retry with a fresh snapshot.
+	txB.NextCommandID()
+	_, err = env.heap.UpdateTuple(txB, rid,
+		NewTuple([]types.Value{types.NewInteger(3)}), schema)
+
+	if err == nil {
+		t.Fatal("expected error from txB update, got nil")
+	}
+	if !errors.Is(err, transaction.ErrSerializationFailure) {
+		t.Fatalf("got %v (%T), want ErrSerializationFailure", err, err)
+	}
+
+	_ = env.tm.Abort(txB, nil)
+}
+
+func TestTableHeap_InsertAndGet2(t *testing.T) {
+	env := setupEnv(t, 2, 8)
+	defer env.Shutdown(t)
+
+	schema := intSchema(t)
+	tx := beginTx(t, env)
+
+	rid := insertInt(t, env, tx, schema, 42)
+
+	tx.NextCommandID() // simulate the SELECT being a new command
+	if got := readInt(t, env, tx, schema, rid); got != 42 {
+		t.Fatalf("GetTuple = %d, want 42", got)
+	}
+}
+
+// TestVisibleToMatchesIsVisible verifies that TableHeap.visibleTo produces
+// the same answer as Snapshot.IsVisible for every combination of tuple
+// state and transaction state. If these ever diverge, one code path has
+// been changed without the other.
+func TestVisibleToMatchesIsVisible(t *testing.T) {
+	env := setupEnv(t, 2, 8)
+	defer env.Shutdown(t)
+
+	// Construct a matrix of tuple headers and verify agreement.
+	cases := []heap.TupleHeader{
+		{XMin: 3, XMax: 0, Cid: 1},
+		{XMin: 3, XMax: 4, Cid: 1},
+		{XMin: 0, XMax: 3, Cid: 1},
+	}
+	for _, h := range cases {
+		tx := beginTx(t, env)
+		tx.NextCommandID()
+		got1 := env.heap.visibleTo(tx, h)
+		got2 := tx.Snapshot.IsVisible(
+			h.XMin, h.XMax, h.Cid,
+			tx.Id, tx.CurrentCommandID(),
+			transaction.SnapshotIsolation,
+			env.tm,
+		)
+		if got1 != got2 {
+			t.Errorf("visibleTo=%v IsVisible=%v for header %+v",
+				got1, got2, h)
+		}
+		env.tm.Commit(tx)
 	}
 }

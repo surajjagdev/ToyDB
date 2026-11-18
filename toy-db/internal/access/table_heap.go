@@ -382,41 +382,12 @@ func (th *TableHeap) currentVersion(
 // Errors from IsCommitted are fail-closed on the creator (hide the row) and
 // fail-open on the deleter (keep the row visible).
 func (th *TableHeap) visibleTo(t *transaction.Transaction, h heap.TupleHeader) bool {
-	// --- own writes ---
-	if h.XMin == t.Id {
-		return h.XMax != t.Id
-	}
-	if h.XMax == t.Id {
-		return false
-	}
-
-	// --- creator check ---
-	if h.XMin >= t.Snapshot.XMax {
-		return false
-	}
-	if t.Snapshot.InProgressContains(h.XMin) {
-		return false
-	}
-	xminCommitted, err := th.tm.IsCommitted(h.XMin)
-	if err != nil || !xminCommitted {
-		return false
-	}
-
-	// --- deleter check ---
-	if h.XMax == 0 {
-		return true
-	}
-	if h.XMax >= t.Snapshot.XMax {
-		return true
-	}
-	if t.Snapshot.InProgressContains(h.XMax) {
-		return true
-	}
-	xmaxCommitted, err := th.tm.IsCommitted(h.XMax)
-	if err != nil {
-		return true // fail-open on delete
-	}
-	return !xmaxCommitted
+	return t.Snapshot.IsVisible(
+		h.XMin, h.XMax, h.Cid,
+		t.Id, t.CurrentCommandID(),
+		transaction.SnapshotIsolation,
+		th.tm,
+	)
 }
 
 // -----------------------------------------------------------------------------
@@ -453,14 +424,39 @@ func (th *TableHeap) MarkTupleAsDeleted(
 	// "genuinely gone" (permanent).
 	if err := heapPage.CanDeleteTuple(rId.Slot); err != nil {
 		header, herr := heapPage.GetTupleHeader(rId.Slot)
-		if herr == nil && header.XMax != 0 && th.tm.IsInProgress(header.XMax) {
+		if herr != nil || header.XMax == 0 {
+			frame.WUnlatch()
+			frame.Unpin()
+			return err
+		}
+
+		if th.tm.IsInProgress(header.XMax) {
 			frame.WUnlatch()
 			frame.Unpin()
 			return transaction.ErrSerializationFailure
 		}
+
+		committed, cerr := th.tm.IsCommitted(header.XMax)
+		if cerr != nil {
+			frame.WUnlatch()
+			frame.Unpin()
+			return cerr
+		}
+		if committed {
+			frame.WUnlatch()
+			frame.Unpin()
+			return transaction.ErrSerializationFailure
+		}
+
+		// Aborted competitor: the row is logically live but has a stale
+		// xmax. This state should not exist if Abort was called with an
+		// applier. Fail loudly so the root cause surfaces.
 		frame.WUnlatch()
 		frame.Unpin()
-		return err
+		return fmt.Errorf(
+			"mark deleted %v: stale xmax %d from aborted tx "+
+				"(abort should have undone this; applier missing?)",
+			rId, header.XMax)
 	}
 
 	// Snapshot before-image for the WAL record.
