@@ -62,11 +62,16 @@ func NewTableHeap(
 	}
 }
 
+type ReclaimedTuple struct {
+	Rid        common.RowId
+	TupleBytes []byte
+}
+
 type VacuumStats struct {
-	PagesScanned  int
-	TuplesRemoved int
-	PagesModified int
-	ReclaimedRIDs []common.RowId // for Phase 4 index cleanup
+	PagesScanned    int
+	TuplesRemoved   int
+	PagesModified   int
+	ReclaimedTuples []ReclaimedTuple // for Phase 4 index cleanup
 }
 
 // -----------------------------------------------------------------------------
@@ -601,83 +606,164 @@ func (th *TableHeap) TupleCounts() (live, dead uint64) {
 	return th.liveTuples.Load(), th.deadTuples.Load()
 }
 
-// VacuumPage removes dead tuple versions from a single page.
+// isDeadTuple reports whether a tuple is invisible to every current and
+// future snapshot, making it safe to physically remove.
 //
-// "Dead" means: XMax is set, IsCommitted(XMax) is true, and XMax is
-// strictly below oldestXmin. Such a version cannot be seen by any current
-// or future transaction.
+// A tuple is dead iff:
+//  1. It has a deleter (XMax != 0)              — it was deleted
+//  2. The deleter is older than oldestXmin      — no live snapshot can still see it
+//  3. The deleter is committed                  — the delete is real, not aborted
 //
-// Not WAL-logged: a crash mid-vacuum leaves some slots reclaimed and some
-// not. The next vacuum pass catches the rest. This is what Postgres does
-// for regular VACUUM.
+// Condition 2 is the key one. A tuple deleted by a transaction that
+// committed 1ms ago is NOT dead if some concurrent snapshot could still
+// see it. Vacuum must respect the oldest visible snapshot horizon.
+func (th *TableHeap) isDeadTuple(header heap.TupleHeader, oldestXmin common.TransactionID) bool {
+	if header.XMax == 0 {
+		return false // never deleted
+	}
+	if header.XMax >= oldestXmin {
+		return false // deleted by a tx >= oldest snapshot — may still be visible to an old snapshot
+	}
+	committed, err := th.tm.IsCommitted(header.XMax)
+	if err != nil {
+		return false // fail-safe: on CLOG error, don't vacuum
+	}
+	return committed
+}
+
+// incDeadTuples adds n to the dead-tuple counter.
+// func (th *TableHeap) incDeadTuples(n uint64) {
+// 	th.deadTuples.Add(n)
+// }
+
+func (th *TableHeap) decDeadTuples(n uint64) {
+	th.deadTuples.Add(^(n - 1))
+}
+
+// VacuumPage scans one heap page, removes tuples that are invisible to all
+// current and future snapshots, and WAL-logs the post-vacuum page image.
+//
+// # The WAL record makes the vacuum effect on this page recoverable
+//
+// Returns:
+//   - removed: number of tuples removed from this page
+//   - reclaimed: one entry per removed tuple (Rid + pre-deletion bytes)
+//   - modified: true if at least one tuple was removed
+//   - err: non-nil on I/O, latch, or WAL error
 func (th *TableHeap) VacuumPage(
 	blockID common.BlockID,
 	oldestXmin common.TransactionID,
-) (removed int, reclaimed []common.RowId, modified bool, err error) {
+) (removed int, reclaimed []ReclaimedTuple, modified bool, err error) {
 	tag := buffer.BufferTag{
 		RelationID: th.rel,
 		ForkID:     th.fork,
 		BlockID:    blockID,
 	}
+
 	frame, err, _ := th.bp.GetPage(tag)
+
 	if err != nil {
-		return 0, nil, false, fmt.Errorf("vacuum page %d: %w", blockID, err)
+		return 0, nil, false, err
 	}
-	defer frame.Unpin()
 
 	frame.WLatch()
 	defer frame.WUnlatch()
+	defer frame.Unpin()
 
 	hp := &heap.HeapPage{Page: frame.Page}
 	numSlots := hp.GetNumSlots()
 
-	for i := 0; i < numSlots; i++ {
-		slot := common.SlotIndex(i)
+	type deadSlot struct {
+		slot  common.SlotIndex
+		bytes []byte
+	}
+
+	dead := make([]deadSlot, 0)
+
+	// go through every slot
+	for slot := common.SlotIndex(0); slot < common.SlotIndex(numSlots); slot++ {
+		// check if slot exists
 		if !hp.DoesTupleInSlotExist(slot) {
 			continue
 		}
+
 		header, err := hp.GetTupleHeader(slot)
+
 		if err != nil {
-			continue // corrupt slot; skip
-		}
-
-		if header.XMax == 0 {
-			continue // live, not deleted
-		}
-		if th.tm.IsInProgress(header.XMax) {
-			continue // deleter still running
-		}
-		committed, err := th.tm.IsCommitted(header.XMax)
-		if err != nil || !committed {
-			continue // aborted deleter — tuple is actually live
-		}
-		if header.XMax >= oldestXmin {
-			continue // some active snapshot can still see it
-		}
-
-		if err := hp.VacuumTuple(slot); err != nil {
 			continue
 		}
-		removed++
-		modified = true
-		reclaimed = append(reclaimed, common.RowId{
-			RelationID: th.rel,
-			BlockID:    blockID,
-			Slot:       slot,
+
+		if !th.isDeadTuple(header, oldestXmin) {
+			continue
+		}
+
+		raw := hp.GetTupleWithSlot(slot)
+
+		if raw == nil {
+			continue
+		}
+
+		b := make([]byte, len(raw))
+		copy(b, raw)
+		dead = append(dead, deadSlot{
+			slot:  slot,
+			bytes: b,
 		})
 	}
 
-	if modified {
-		// Page content changed. Mark dirty without advancing LSN — vacuum
-		// has no WAL record. The frame's existing recLSN stays, so redo
-		// won't try to replay anything vacuum-specific.
-		th.bp.MarkDirtyWithLSN(frame, frame.Page.GetLSN())
-		if removed > 0 {
-			th.deadTuples.Add(^uint64(removed - 1)) // subtract `removed`
+	if len(dead) == 0 {
+		return 0, nil, false, nil
+	}
+
+	// pass 2: snapshot the page for rollback
+	preVacuum := make([]byte, len(frame.Page))
+	copy(preVacuum, frame.Page)
+
+	// pass 3: apply vacuum in memory
+	for _, d := range dead {
+		if err := hp.VacuumTuple(d.slot); err != nil {
+			// Corruption: partial state would be inconsistent with the
+			// WAL record. Roll back and fail.
+			copy(frame.Page, preVacuum)
+			return 0, nil, false,
+				fmt.Errorf("vacuum: clear slot %d on block %d: %w", d.slot, blockID, err)
 		}
 	}
 
-	return removed, reclaimed, modified, nil
+	th.decDeadTuples(uint64(len(dead)))
+
+	// pass 4: wal log the vacuum page
+	lsn, err := th.wal.Append(&wal.Record{
+		TxID:  0,
+		Type:  wal.RecVacuum,
+		Flags: wal.FlagHasAfter,
+		Data:  wal.EncodeFPW(th.rel, th.fork, blockID, frame.Page),
+	})
+
+	if err != nil {
+		copy(frame.Page, preVacuum)
+		return 0, nil, false,
+			fmt.Errorf("vacuum: wal append: %w", err)
+	}
+
+	frame.Page.SetLSN(lsn)
+	th.bp.MarkDirtyWithLSN(frame, lsn)
+
+	// build res
+	reclaimed = make([]ReclaimedTuple, 0, len(dead))
+
+	for _, d := range dead {
+		reclaimed = append(reclaimed, ReclaimedTuple{
+			Rid: common.RowId{
+				RelationID: th.rel,
+				BlockID:    blockID,
+				Slot:       d.slot,
+			},
+			TupleBytes: d.bytes,
+		})
+	}
+
+	return len(dead), reclaimed, true, nil
 }
 
 func (th *TableHeap) VacuumRelation(
@@ -695,13 +781,14 @@ func (th *TableHeap) VacuumRelation(
 	}
 
 	for blockID := common.BlockID(0); blockID < pageCount; blockID++ {
-		removed, rids, modified, err := th.VacuumPage(blockID, oldestXmin)
+		removed, reclaimed, modified, err := th.VacuumPage(blockID, oldestXmin)
+
 		if err != nil {
 			return stats, fmt.Errorf("vacuum: page %d: %w", blockID, err)
 		}
 		stats.PagesScanned++
 		stats.TuplesRemoved += removed
-		stats.ReclaimedRIDs = append(stats.ReclaimedRIDs, rids...)
+		stats.ReclaimedTuples = append(stats.ReclaimedTuples, reclaimed...)
 		if modified {
 			stats.PagesModified++
 			// Refresh FSM with the page's new free space.

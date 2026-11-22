@@ -1653,3 +1653,72 @@ func TestVisibleToMatchesIsVisible(t *testing.T) {
 		env.tm.Commit(tx)
 	}
 }
+
+// TestVacuumPageReclaimedBytesAreOwned verifies that the bytes returned in
+// VacuumStats are a copy, not a window into the page buffer. The frame that
+// held the vacuumed page is unpinned before VacuumPage returns and can be
+// evicted; if TupleBytes aliased it, this test's forced eviction would
+// overwrite them with another page's contents.
+func TestVacuumPageReclaimedBytesAreOwned(t *testing.T) {
+	// One frame per partition: touching any other page evicts the current one.
+	env := setupEnv(t, 1, 2)
+	defer env.Shutdown(t)
+
+	schema := intSchema(t)
+
+	tx0 := beginTx(t, env)
+	rid := insertInt(t, env, tx0, schema, 7)
+	if err := env.tm.Commit(tx0); err != nil {
+		t.Fatalf("commit insert: %v", err)
+	}
+
+	tx1 := beginTx(t, env)
+	tx1.NextCommandID()
+	if err := env.heap.MarkTupleAsDeleted(tx1, rid); err != nil {
+		t.Fatalf("MarkTupleAsDeleted: %v", err)
+	}
+	if err := env.tm.Commit(tx1); err != nil {
+		t.Fatalf("commit delete: %v", err)
+	}
+
+	removed, reclaimed, _, err := env.heap.VacuumPage(
+		rid.BlockID, env.tm.OldestActiveSnapshot(),
+	)
+	if err != nil {
+		t.Fatalf("VacuumPage: %v", err)
+	}
+	if removed != 1 || len(reclaimed) != 1 {
+		t.Fatalf("removed=%d len(reclaimed)=%d, want 1/1", removed, len(reclaimed))
+	}
+
+	got := reclaimed[0].TupleBytes
+	expected := append([]byte(nil), got...)
+
+	// Fill the page and spill into a new one, forcing the vacuumed frame to
+	// be evicted and its buffer reused. With one frame, the first access to
+	// the new block is enough.
+	tx2 := beginTx(t, env)
+	for i := 0; i < 1000; i++ {
+		insertInt(t, env, tx2, schema, int32(i))
+	}
+	if err := env.tm.Commit(tx2); err != nil {
+		t.Fatalf("commit filler: %v", err)
+	}
+
+	if !bytes.Equal(got, expected) {
+		t.Fatalf("reclaimed bytes changed after frame eviction:\n got %x\nwant %x",
+			got, expected)
+	}
+
+	tuple, err := DeserializeTuple(got, schema)
+	if err != nil {
+		t.Fatalf("DeserializeTuple: %v", err)
+	}
+	val, ok := tuple.Values[0].(types.Fixed4ByteValue)
+	if !ok {
+		t.Fatalf("expected integer column, got %T", tuple.Values[0])
+	}
+	if val.Value != 7 {
+		t.Errorf("reclaimed payload = %d, want 7", val.Value)
+	}
+}

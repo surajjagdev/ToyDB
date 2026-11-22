@@ -51,7 +51,7 @@ func (a *HeapApplier) ApplyAfterImage(rec *wal.Record) error {
 			return hp.ReplayDelete(row.Slot, rec.TxID)
 		})
 
-	case wal.RecFPW:
+	case wal.RecFPW, wal.RecVacuum:
 		rel, fork, blockID, pageBytes, err := wal.DecodeFPW(rec.Data)
 		if err != nil {
 			return fmt.Errorf("decode fpw: %w", err)

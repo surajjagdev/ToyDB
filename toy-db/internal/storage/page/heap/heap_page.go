@@ -232,6 +232,11 @@ func (h *HeapPage) DoesTupleInSlotExist(slot common.SlotIndex) bool {
 // GetTupleWithSlot returns the tuple bytes for the given slot.
 // Does not validate the slot — callers should check
 // DoesTupleInSlotExist first.
+//
+// The returned slice aliases the page buffer; it is not a copy. It is only
+// safe to use while the page latch is held. Copy it if it must outlive the
+// latch or the frame's Unpin (an evicted frame's buffer is reused for other
+// pages).
 func (h *HeapPage) GetTupleWithSlot(slot common.SlotIndex) []byte {
 	slotOffset := getSlotOffset(slot)
 	v := common.ByteOrder.Uint32(h.Page[slotOffset : slotOffset+ItemIdSize])
@@ -472,6 +477,9 @@ func (h *HeapPage) DeleteTuple(
 // function does no visibility checking; it just flips the flags.
 //
 // Idempotent: if the slot is already unused or deleted, returns nil.
+//
+// The returned bytes still alias the page buffer (see GetTupleWithSlot).
+// Copy them if they must outlive the page latch or the frame's Unpin.
 func (h *HeapPage) VacuumTuple(
 	slot common.SlotIndex,
 ) error {

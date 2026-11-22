@@ -143,7 +143,7 @@ func applyDirtyPageRecord(res *AnalysisResult, rec *wal.Record) {
 		}
 		res.DirtyPages.Add(row, rec.LSN)
 
-	case wal.RecFPW:
+	case wal.RecFPW, wal.RecVacuum:
 		rel, _, blockID, _, err := wal.DecodeFPW(rec.Data)
 		if err != nil {
 			return

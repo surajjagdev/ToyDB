@@ -20,6 +20,8 @@ const (
 	RecFPW // full page write
 	RecCheckpoint
 	RecClear
+	// logs full page after vacuum
+	RecVacuum
 )
 
 // 8 total flags for recovery passes and undos
