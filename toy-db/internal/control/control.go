@@ -7,7 +7,6 @@
 package control
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -130,13 +129,13 @@ func Remove(vfd *disk.VFDCache, dir string) error {
 // encode serializes rec with a trailing CRC.
 func encode(rec *Record) []byte {
 	buf := make([]byte, Size)
-	binary.LittleEndian.PutUint32(buf[0:], Magic)
-	binary.LittleEndian.PutUint32(buf[4:], Version)
-	binary.LittleEndian.PutUint64(buf[8:], uint64(rec.RedoLSN))
-	binary.LittleEndian.PutUint64(buf[16:], uint64(rec.CheckpointLSN))
-	binary.LittleEndian.PutUint64(buf[24:], uint64(rec.NextTxID))
+	common.ByteOrder.PutUint32(buf[0:], Magic)
+	common.ByteOrder.PutUint32(buf[4:], Version)
+	common.ByteOrder.PutUint64(buf[8:], uint64(rec.RedoLSN))
+	common.ByteOrder.PutUint64(buf[16:], uint64(rec.CheckpointLSN))
+	common.ByteOrder.PutUint64(buf[24:], uint64(rec.NextTxID))
 	crc := crc32.Update(0, crcTable, buf[:Size])
-	binary.LittleEndian.PutUint32(buf[36:], crc)
+	common.ByteOrder.PutUint32(buf[36:], crc)
 	return buf
 }
 
@@ -146,22 +145,22 @@ func decode(buf []byte) (*Record, error) {
 		return nil, fmt.Errorf("%w: size %d != %d", ErrCorrupt, len(buf), Size)
 	}
 
-	magic := binary.LittleEndian.Uint32(buf[0:])
+	magic := common.ByteOrder.Uint32(buf[0:])
 	if magic != Magic {
 		return nil, fmt.Errorf("%w: magic 0x%08X != 0x%08X",
 			ErrCorrupt, magic, Magic)
 	}
 
-	version := binary.LittleEndian.Uint32(buf[4:])
+	version := common.ByteOrder.Uint32(buf[4:])
 	if version != Version {
 		return nil, fmt.Errorf("%w: version %d != %d",
 			ErrCorrupt, version, Version)
 	}
 
-	wantCRC := binary.LittleEndian.Uint32(buf[36:])
+	wantCRC := common.ByteOrder.Uint32(buf[36:])
 	crcBuf := make([]byte, Size)
 	copy(crcBuf, buf)
-	binary.LittleEndian.PutUint32(crcBuf[36:], 0)
+	common.ByteOrder.PutUint32(crcBuf[36:], 0)
 	gotCRC := crc32.Update(0, crcTable, crcBuf)
 	if gotCRC != wantCRC {
 		return nil, fmt.Errorf("%w: CRC 0x%08X != 0x%08X",
@@ -169,8 +168,8 @@ func decode(buf []byte) (*Record, error) {
 	}
 
 	return &Record{
-		RedoLSN:       wal.LSN(binary.LittleEndian.Uint64(buf[8:])),
-		CheckpointLSN: wal.LSN(binary.LittleEndian.Uint64(buf[16:])),
-		NextTxID:      common.TransactionID(binary.LittleEndian.Uint64(buf[24:])),
+		RedoLSN:       wal.LSN(common.ByteOrder.Uint64(buf[8:])),
+		CheckpointLSN: wal.LSN(common.ByteOrder.Uint64(buf[16:])),
+		NextTxID:      common.TransactionID(common.ByteOrder.Uint64(buf[24:])),
 	}, nil
 }
